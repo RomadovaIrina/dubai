@@ -30,4 +30,5 @@ jobs:
           platforms: linux/amd64
           push: true
           provenance: false
-          tags: ghcr.io/romadovairina/dubai:runtime-5090-${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/RomadovaIrina/dubai
+          tags: ghcr.io/romadovairina/dabai-ls-runtime:runtime-5090-${{ github.sha }}

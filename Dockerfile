@@ -21,7 +21,7 @@ RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs CMAKE_BUILD_PARALLEL_LEVEL=3 CUDACX
     uv pip install --python /venv/dabai/bin/python --target /opt/llama_cuda --no-deps llama-cpp-python==0.3.35
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0 libsndfile1 libgomp1 tini procps ca-certificates curl fonts-dejavu-core fonts-noto-core fonts-noto-cjk gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends rsync openssh-client ffmpeg libgl1 libglib2.0-0 libsndfile1 libgomp1 tini procps ca-certificates curl fonts-dejavu-core fonts-noto-core fonts-noto-cjk gcc libc6-dev && rm -rf /var/lib/apt/lists/*
 COPY --from=build /opt /opt
 COPY --from=build /venv /venv
 ENV PATH="/venv/dabai/bin:${PATH}" PYTHONPATH="/opt/llama_cuda" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
