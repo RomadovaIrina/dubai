@@ -1,29 +1,34 @@
 # syntax=docker/dockerfile:1
-FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
-FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04 AS build
-COPY --from=uv /uv /usr/local/bin/uv
-ENV DEBIAN_FRONTEND=noninteractive UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1 UV_HTTP_TIMEOUT=480 UV_HTTP_RETRIES=5
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential git cmake pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN uv python install 3.11.18 && for e in api dabai mediapipe pyworker; do uv venv --python 3.11.18 /venv/$e || exit 1; done
-COPY requirements.*.txt /locks/
-WORKDIR /locks
-RUN uv pip install --no-deps --python /venv/api/bin/python -r requirements.api.lock.txt && \
-    uv pip install --no-deps --python /venv/mediapipe/bin/python -r requirements.mediapipe.lock.txt && \
-    uv pip install --no-deps --python /venv/pyworker/bin/python -r requirements.worker.txt
-RUN P=/venv/dabai/bin/python && grep -Ev '^(torch==|torchvision==|torchaudio==|insightface==|llama-cpp-python==|.*git\+)' requirements.dabai.lock.txt > core && \
-    grep 'git+' requirements.dabai.lock.txt > gitdeps && \
-    uv pip install --python $P --no-deps -r core -r requirements.main.lock.txt && \
-    uv pip install --python $P --no-deps --index-url https://download.pytorch.org/whl/cu128 torch==2.7.1+cu128 torchvision==0.22.1+cu128 torchaudio==2.7.1+cu128 && \
-    uv pip install --python $P --no-deps -r gitdeps && \
-    uv pip install --python $P --no-deps --no-build-isolation insightface==0.7.3
-RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs CMAKE_BUILD_PARALLEL_LEVEL=3 CUDACXX=/usr/local/cuda/bin/nvcc \
-    CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=120 -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX512=OFF" \
-    uv pip install --python /venv/dabai/bin/python --target /opt/llama_cuda --no-deps llama-cpp-python==0.3.35
-FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+# Experimental linux/amd64 runtime only. Never include a private release or keys.
+FROM ghcr.io/romadovairina/dabai-ls-runtime@sha256:f342617c088c0c310589f8eb3511832adbfc79b629a1e5bcf7967e0919c47f49 AS existing
+FROM existing AS split
+RUN set -eu; mkdir /parts; \
+    find /venv -type f -print0 | xargs -0 sha256sum > /parts/venv.sha256; \
+    cd /venv/dabai/lib/python3.11/site-packages; \
+    for lib in cublas cudnn cusparse cufft; do mv "nvidia/$lib" "/parts/$lib"; done; \
+    mv torch nvidia /parts/; mv /venv/api /venv/mediapipe /venv/pyworker /parts/
+FROM nvidia/cuda:12.8.1-base-ubuntu24.04@sha256:e711c99333fdfe8ae1e677b4972be6c5021f0128a1d31f775c7e58d88921b6a9
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends rsync openssh-client ffmpeg libgl1 libglib2.0-0 libsndfile1 libgomp1 tini procps ca-certificates curl fonts-dejavu-core fonts-noto-core fonts-noto-cjk gcc libc6-dev && rm -rf /var/lib/apt/lists/*
-COPY --from=build /opt /opt
-COPY --from=build /venv /venv
+COPY --from=existing /opt /opt
+COPY --from=split /venv /venv
+COPY --from=split /parts/torch /venv/dabai/lib/python3.11/site-packages/torch
+COPY --from=split /parts/nvidia /venv/dabai/lib/python3.11/site-packages/nvidia
+COPY --from=split /parts/cublas /venv/dabai/lib/python3.11/site-packages/nvidia/cublas
+COPY --from=split /parts/cudnn /venv/dabai/lib/python3.11/site-packages/nvidia/cudnn
+COPY --from=split /parts/cusparse /venv/dabai/lib/python3.11/site-packages/nvidia/cusparse
+COPY --from=split /parts/cufft /venv/dabai/lib/python3.11/site-packages/nvidia/cufft
+COPY --from=split /parts/api /venv/api
+COPY --from=split /parts/mediapipe /venv/mediapipe
+COPY --from=split /parts/pyworker /venv/pyworker
+RUN --mount=from=split,source=/parts/venv.sha256,target=/tmp/venv.sha256,ro sha256sum --quiet -c /tmp/venv.sha256
 ENV PATH="/venv/dabai/bin:${PATH}" PYTHONPATH="/opt/llama_cuda" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-RUN python -c "import torch,cv2,pynvml; assert torch.version.cuda=='12.8'" && /venv/api/bin/python -c 'import uvicorn,fastapi' && /venv/pyworker/bin/python -c 'from vastai import WorkerConfig' && /venv/mediapipe/bin/python -c 'import mediapipe'
+# Register wheel libraries for llama.cpp and ONNX, which can run before torch.
+RUN set -eu; for dir in /venv/dabai/lib/python3.11/site-packages/nvidia/*/lib; do test -d "$dir"; echo "$dir"; done >/etc/ld.so.conf.d/00-dabai-cu128.conf; ldconfig; \
+    python -c "import ctypes; [ctypes.CDLL(x) for x in ('libcublas.so.12','libcudnn.so.9','libcufft.so.11','libcusparse.so.12','libcurand.so.10','libnvrtc.so.12')]" && \
+    python -c "import torch,cv2,pynvml,onnxruntime; assert torch.version.cuda=='12.8' and torch.backends.cudnn.is_available() and 'CUDAExecutionProvider' in onnxruntime.get_available_providers()" && \
+    /venv/api/bin/python -c 'import uvicorn,fastapi' && /venv/pyworker/bin/python -c 'from vastai import WorkerConfig' && /venv/mediapipe/bin/python -c 'import mediapipe'
+# Only driver libraries are supplied by the GPU host.
+RUN set -eu; for obj in /opt/llama_cuda/llama_cpp/lib/libggml-cuda.so /venv/dabai/lib/python3.11/site-packages/onnxruntime/capi/libonnxruntime_providers_cuda.so; do \
+    test -s "$obj"; deps="$(LD_LIBRARY_PATH="/opt/llama_cuda/llama_cpp/lib:${LD_LIBRARY_PATH}" ldd "$obj")"; if echo "$deps" | grep 'not found' | grep -Ev 'lib(cuda|nvidia-ml)\.so\.1 '; then exit 1; fi; done
 CMD ["/bin/bash"]
